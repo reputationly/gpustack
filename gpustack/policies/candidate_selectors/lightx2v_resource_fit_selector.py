@@ -22,6 +22,76 @@ EVENT_ACTION_PROFILE_FIT = "lightx2v_profile_fit_msg"
 # Minimum RAM reserved per LightX2V instance (host offload staging etc.).
 _MIN_RAM_CLAIM = 2 * 1024**3
 
+# Model-level override, same shape as the existing GPUSTACK_MODEL_VRAM_CLAIM.
+#
+# Why this exists: these profile backends book the WHOLE GPU as VRAM but used to
+# book a flat 2 GiB of host RAM. For vLLM-Omni that is off by up to ~90x (measured
+# 186 GiB for a ref2va replica): the scheduler let the instance through, the
+# container started loading weights, and the kernel OOM-killer killed it. From the
+# UI that looks like "stuck starting / keeps restarting" with no hint of the cause,
+# because the no-candidate message only ever talked about GPU counts.
+#
+# Accepts raw bytes ("206158430208") or a human unit ("192GiB" / "192G" / "192GB").
+_RAM_CLAIM_ENV = "GPUSTACK_MODEL_RAM_CLAIM"
+_UNIT_MULTIPLIERS = {
+    "": 1,
+    "B": 1,
+    "K": 1024,
+    "KB": 1024,
+    "KIB": 1024,
+    "M": 1024**2,
+    "MB": 1024**2,
+    "MIB": 1024**2,
+    "G": 1024**3,
+    "GB": 1024**3,
+    "GIB": 1024**3,
+    "T": 1024**4,
+    "TB": 1024**4,
+    "TIB": 1024**4,
+}
+
+
+def _gib(n: int) -> int:
+    return round(n / 1024**3)
+
+
+def parse_ram_claim(raw: str) -> int:
+    """Parse a RAM claim like "192GiB", "192G" or "206158430208" into bytes.
+
+    Raises ValueError on anything unrecognised so a typo surfaces at schedule time
+    instead of silently falling back to 2 GiB (the bug this override exists to fix).
+    """
+    text = raw.strip().upper().replace(" ", "")
+    if not text:
+        raise ValueError("empty RAM claim")
+    digits = text.rstrip("BKMGTI")
+    unit = text[len(digits) :]
+    if not digits.isdigit():
+        raise ValueError(f"not a number: {raw!r}")
+    multiplier = _UNIT_MULTIPLIERS.get(unit)
+    if multiplier is None:
+        raise ValueError(f"unknown unit {unit!r} in {raw!r}")
+    return int(digits) * multiplier
+
+
+def resolve_ram_claim(model: Model) -> int:
+    """Host RAM a single replica of this model must be guaranteed."""
+    raw = (model.env or {}).get(_RAM_CLAIM_ENV)
+    if raw is None:
+        return _MIN_RAM_CLAIM
+    try:
+        return parse_ram_claim(str(raw))
+    except ValueError as exc:
+        logger.warning(
+            "Invalid %s for model %s (%s); falling back to %d bytes",
+            _RAM_CLAIM_ENV,
+            model.name,
+            exc,
+            _MIN_RAM_CLAIM,
+        )
+        return _MIN_RAM_CLAIM
+
+
 # LightX2V profiles reserve the WHOLE GPU (dedicated nodes). A GPU only counts as
 # usable if nearly all of its VRAM is free — otherwise a whole-GPU profile could
 # be co-scheduled onto a GPU already holding another allocation and OOM. The
@@ -95,7 +165,7 @@ class LightX2VResourceFitSelector(CustomBackendResourceFitSelector):
         # Profile fixes the footprint; skip model-weight estimation. The whole
         # free VRAM of each chosen GPU is booked in the candidate below.
         self._vram_claim = 0
-        self._ram_claim = _MIN_RAM_CLAIM
+        self._ram_claim = resolve_ram_claim(self._model)
 
         if self._selected_gpu_workers:
             # User pinned specific GPUs. Reserve those GPUs' whole free VRAM
@@ -124,6 +194,8 @@ class LightX2VResourceFitSelector(CustomBackendResourceFitSelector):
         need = self._gpus_per_replica
         candidates: List[ModelInstanceScheduleCandidate] = []
         largest_free_count = 0
+        best_ram_blocked = 0
+        best_ram_blocked_worker = None
 
         workers_by_gpu_type = group_workers_by_gpu_type(workers)
         for gpu_type, workers_of_type in workers_by_gpu_type.items():
@@ -135,6 +207,13 @@ class LightX2VResourceFitSelector(CustomBackendResourceFitSelector):
                     self._model_instances, worker, gpu_type
                 )
                 if allocatable.ram < self._ram_claim:
+                    # Remember the best RAM we saw so the rejection message can say
+                    # "RAM was the blocker" instead of only reporting GPU counts —
+                    # a flat 2 GiB claim used to make this branch unreachable, and
+                    # a RAM-starved placement died later as a container OOM.
+                    if allocatable.ram > best_ram_blocked:
+                        best_ram_blocked = allocatable.ram
+                        best_ram_blocked_worker = worker.name
                     continue
 
                 vram_totals = self._get_worker_vram_totals(worker, gpu_type)
@@ -168,15 +247,24 @@ class LightX2VResourceFitSelector(CustomBackendResourceFitSelector):
                     )
 
         if not candidates:
+            msg = (
+                f"{self._ENGINE_LABEL} profile needs {need} free GPU(s) on a single worker; "
+                f"the largest available worker has {largest_free_count} free GPU(s)."
+            )
+            if best_ram_blocked_worker is not None:
+                # Either GPU was fine and only RAM blocked it, or both blocked it.
+                # Say which, with numbers — otherwise the operator sees "no suitable
+                # workers" and has no way to tell a RAM problem from a GPU one.
+                msg += (
+                    f" Host RAM is also a blocker: each replica needs "
+                    f"{_gib(self._ram_claim)} GiB, the best worker "
+                    f"({best_ram_blocked_worker}) had only {_gib(best_ram_blocked)} GiB "
+                    f"available. This limit comes from {_RAM_CLAIM_ENV}."
+                )
             self._event_collector.add(
                 EventLevelEnum.INFO,
                 EVENT_ACTION_PROFILE_FIT,
-                str(
-                    ListMessageBuilder(
-                        f"{self._ENGINE_LABEL} profile needs {need} free GPU(s) on a single worker; "
-                        f"the largest available worker has {largest_free_count} free GPU(s)."
-                    )
-                ),
+                str(ListMessageBuilder(msg)),
             )
         return candidates
 
