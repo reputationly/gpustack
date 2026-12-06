@@ -212,8 +212,9 @@ class Roller:
             for cand in self.api.instances():
                 if cand["model_id"] != mid or cand["id"] in before:
                     continue
-                if cand["worker_ip"] != ip:
-                    continue
+                # 不再要求"落在同一台机器上":调度器完全可能把替代实例放到别的节点
+                # (原来按 worker_ip 过滤,结果实例已经起来了、脚本却干等到超时报 FAIL)。
+                # 归属歧义改由下面的"同一模型串行"保证。
                 port = (cand.get("ports") or [None])[0]
                 if not port or not serves(ip, port):
                     continue
@@ -242,6 +243,9 @@ def main() -> int:
     ap.add_argument(
         "--max-parallel", type=int, default=4, help="跨机并行度(同机永远串行)"
     )
+    ap.add_argument(
+        "--limit", type=int, help="只处理前 N 个实例(先做金丝雀验证时用,如 --limit 1)"
+    )
     ap.add_argument("--dry-run", action="store_true", help="只打印计划,不动实例")
     ap.add_argument("--api-key", help="GPUSTACK API key(默认现签 admin JWT)")
     args = ap.parse_args()
@@ -262,6 +266,8 @@ def main() -> int:
         wanted = {m.strip() for m in args.models.split(",") if m.strip()}
         instances = [i for i in instances if i["model_name"] in wanted]
     instances.sort(key=lambda i: (i["model_name"], i["id"]))
+    if args.limit:
+        instances = instances[: args.limit]
     if not instances:
         print(f"没有匹配的实例(backend={args.backend}, models={args.models})")
         return 0
@@ -276,12 +282,17 @@ def main() -> int:
     roller = Roller(api, args.engine_ref, args.expect_image_id, args.dry_run)
     sem = threading.Semaphore(max(1, args.max_parallel))
     per_worker: dict[str, threading.Lock] = {}
+    per_model: dict[int, threading.Lock] = {}
 
     def run(inst: dict) -> None:
         with sem:
-            # 同一台机器上的多个实例共享显存,必须串行
-            with per_worker.setdefault(inst["worker_ip"], threading.Lock()):
-                roller.roll_one(inst)
+            # 两层锁:
+            #  - per_model:替代实例可能被调度到别的节点,同模型并发时无法从"新增了哪个
+            #    实例"分辨是谁的 → 同模型串行,归属自然无歧义;
+            #  - per_worker:同一台机器上的多个实例共享显存,也必须串行。
+            with per_model.setdefault(inst["model_id"], threading.Lock()):
+                with per_worker.setdefault(inst["worker_ip"], threading.Lock()):
+                    roller.roll_one(inst)
 
     threads = [threading.Thread(target=run, args=(i,)) for i in instances]
     for t in threads:
