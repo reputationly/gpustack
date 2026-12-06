@@ -4,6 +4,7 @@ from typing import List
 from gpustack.policies.base import ModelInstanceScheduleCandidate
 from gpustack.policies.candidate_selectors.custom_backend_resource_fit_selector import (
     CustomBackendResourceFitSelector,
+    EVENT_ACTION_RESOURCE_ESTIMATION,
 )
 from gpustack.policies.event_recorder.recorder import EventLevelEnum
 from gpustack.policies.utils import (
@@ -152,6 +153,25 @@ class LightX2VResourceFitSelector(CustomBackendResourceFitSelector):
             getattr(model, "readable_source", None) or getattr(model, "name", "?"),
         )
         return 1
+
+    def _add_no_candidates_message(self):
+        """说清「N 张整卡 + X GiB 宿主内存」。
+
+        父类那句是 "Required VRAM 0.0 GiB, RAM 2.0 GiB" —— profile 后端把整卡
+        booked 进 candidate、_vram_claim 恒为 0，所以 VRAM 那半句永远是 0.0 GiB，
+        运维看到会以为这个模型不占显存，误导性比信息量大。
+        """
+        self._event_collector.add(
+            EventLevelEnum.INFO,
+            EVENT_ACTION_RESOURCE_ESTIMATION,
+            str(
+                ListMessageBuilder(
+                    f"No suitable workers found. Each replica needs "
+                    f"{self._gpus_per_replica} whole GPU(s) and "
+                    f"{_gib(self._ram_claim)} GiB of host RAM."
+                )
+            ),
+        )
 
     @staticmethod
     def _gpu_is_whole(free_vram: int, total_vram: int) -> bool:
