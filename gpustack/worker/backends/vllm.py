@@ -57,6 +57,35 @@ logger = logging.getLogger(__name__)
 # must be rounded up to the next allowed value.
 _VLLM_LORA_RANK_CHOICES = (8, 16, 32, 64, 128, 256, 320, 512)
 
+# KV connectors whose client dials a store daemon on the host network. Their
+# address discovery keys off VLLM_HOST_IP: a config placeholder such as
+# `${VLLM_HOST_IP}` stays unexpanded without it, and vLLM's own fallback is
+# loopback -- an address a node-bound client does not listen on.
+_EXTERNAL_KV_STORE_CONNECTORS = frozenset({"MooncakeStoreConnector"})
+
+
+def uses_external_kv_store(backend_parameters: Optional[List[str]]) -> bool:
+    """
+    Whether the user's vLLM arguments configure an out-of-process KV store
+    connector (e.g. Mooncake).
+
+    ``--kv-transfer-config`` is parsed as JSON and matched on ``kv_connector``:
+    a substring search over the raw argv would also fire on comments, log text
+    or an unrelated value that merely mentions the connector name, silently
+    pinning VLLM_HOST_IP for a model that does not need it. An unparsable
+    value is left alone here and rejected by vLLM itself at startup.
+    """
+    raw = find_parameter(backend_parameters or [], ["kv-transfer-config"])
+    if not raw:
+        return False
+    try:
+        config = json.loads(raw)
+    except (TypeError, ValueError):
+        return False
+    if not isinstance(config, dict):
+        return False
+    return config.get("kv_connector") in _EXTERNAL_KV_STORE_CONNECTORS
+
 
 def _round_up_vllm_lora_rank(rank: int) -> int:
     for choice in _VLLM_LORA_RANK_CHOICES:
@@ -387,6 +416,10 @@ class VLLMServer(InferenceServer):
         if is_distributed:
             self._set_distributed_env(env, deployment_metadata)
 
+        # Single-node instances with an out-of-process KV store need the same
+        # host address the distributed path pins.
+        self._set_external_kv_store_env(env)
+
         # Apply Ascend-specific environment variables
         if is_ascend(self._get_selected_gpu_devices()):
             self._set_ascend_env(env)
@@ -434,6 +467,45 @@ class VLLMServer(InferenceServer):
             vram_claim = self._get_total_vram_claim()
             ram_size = int(vram_claim * extended_kv_cache.ram_ratio)
             env["LMCACHE_MAX_LOCAL_CPU_SIZE"] = str(byte_to_gib(ram_size))
+
+    def _set_external_kv_store_env(self, env: Dict[str, str]):
+        """
+        Pin VLLM_HOST_IP for single-node instances backed by an out-of-process
+        KV store (Mooncake).
+
+        The store client binds the node address. A store config that
+        references `${VLLM_HOST_IP}` (e.g. Mooncake dummy mode's
+        `client_server_address`) is left unexpanded when the variable is
+        missing and rejected by vLLM at startup; one that does not reference it
+        falls back to resolving the local address from VLLM_HOST_IP, which
+        defaults to loopback, an address the client does not listen on.
+        Distributed instances already get VLLM_HOST_IP from
+        `_set_distributed_env`; this covers the
+        single-node + external-store case, which is exactly the one where the
+        model env is the only other source of that value.
+
+        Never overwrite, only fill a gap: `_get_configured_env` already merged
+        the model's own env, so a user-provided VLLM_HOST_IP must win -- it is
+        also the escape hatch when a node reports a bridge/multi-NIC address
+        that the store client does not listen on.
+        """
+        if "VLLM_HOST_IP" in env:
+            return
+        if not uses_external_kv_store(self._model.backend_parameters):
+            return
+        ip = self._worker.ip
+        if not ip:
+            logger.warning(
+                "Model uses an external KV store connector but the worker has no "
+                "address to advertise; leaving VLLM_HOST_IP unset. The connector "
+                "may fall back to loopback and fail to reach the store."
+            )
+            return
+        env["VLLM_HOST_IP"] = ip
+        logger.info(
+            f"Set VLLM_HOST_IP={ip} for external KV store connector "
+            f"(model instance {self._model_instance.name})."
+        )
 
     def _resolve_multinode_shape(
         self,

@@ -27,6 +27,7 @@ from gpustack.worker.backends.sglang import (
 from gpustack.worker.backends.vllm import (
     VLLMServer,
     extend_vllm_mounted_lora_arguments,
+    uses_external_kv_store,
     _round_up_vllm_lora_rank,
     get_access_log_arguments as get_vllm_access_log_arguments,
     get_cache_report_arguments as get_vllm_cache_report_arguments,
@@ -1320,3 +1321,158 @@ def test_shm_env_override_and_default_single_source():
         ).shm_size_gib
         == default
     )
+
+
+# ── 单节点 + 外部 KV store 的 VLLM_HOST_IP ──────────────────────────────────
+#
+# mooncake_client 只监听节点 IP,而 vLLM 的 VLLM_HOST_IP 默认取 loopback —— 单节点
+# 实例因此连不上 store,报错是 `unreachable` 之类,看不出根因。多节点实例本来就有
+# `_set_distributed_env` 注入这个变量,只有单节点这条路径漏了。下面的测试钉住:
+
+
+@pytest.mark.parametrize(
+    "backend_parameters,expected",
+    [
+        # 没有 KV 传输配置:绝大多数模型走这里,不能被注入。
+        (None, False),
+        ([], False),
+        (["--tensor-parallel-size", "2"], False),
+        # 别的 KV 连接器(LMCache),不是外部 store。
+        (
+            [
+                "--kv-transfer-config",
+                '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}',
+            ],
+            False,
+        ),
+        # 正确解析到 Mooncake:两种 argv 写法都要认。
+        (
+            [
+                "--kv-transfer-config",
+                '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}',
+            ],
+            True,
+        ),
+        (
+            [
+                "--kv-transfer-config="
+                '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}'
+            ],
+            True,
+        ),
+        # 只有子串命中、不是真正配置的那一项:JSON 解析后 kv_connector 对不上。
+        (
+            [
+                "--kv-transfer-config",
+                '{"kv_connector":"LMCacheConnectorV1",'
+                '"kv_connector_extra_config":{"note":"MooncakeStoreConnector"}}',
+            ],
+            False,
+        ),
+        # 非法 JSON / 非对象:交给 vLLM 启动时报错,这里不猜。
+        (["--kv-transfer-config", "MooncakeStoreConnector"], False),
+        (["--kv-transfer-config", '["MooncakeStoreConnector"]'], False),
+        (["--kv-transfer-config", ""], False),
+    ],
+)
+def test_uses_external_kv_store(backend_parameters, expected):
+    assert uses_external_kv_store(backend_parameters) is expected
+
+
+def _make_vllm_env_server(backend_parameters, worker_ip="10.0.0.231", model_env=None):
+    """VLLMServer 的最小桩:只为跑 _get_configured_env 的 env 合并路径。"""
+    server = VLLMServer.__new__(VLLMServer)
+    server._config = None
+    server._worker = types.SimpleNamespace(ip=worker_ip, ifname="eth0")
+    server._model_instance = types.SimpleNamespace(name="qwen4-a3b")
+    server._model = types.SimpleNamespace(
+        backend_parameters=backend_parameters,
+        env=model_env,
+        extended_kv_cache=None,
+    )
+    server._should_disable_cuda_compat = lambda: False
+    server._get_selected_gpu_devices = lambda: [
+        types.SimpleNamespace(vendor="NVIDIA", arch_family=None)
+    ]
+    return server
+
+
+@pytest.mark.parametrize(
+    "backend_parameters",
+    [
+        None,
+        [],
+        ["--tensor-parallel-size", "2"],
+        [
+            "--kv-transfer-config",
+            '{"kv_connector":"LMCacheConnectorV1","kv_role":"kv_both"}',
+        ],
+    ],
+)
+def test_single_node_without_external_store_does_not_pin_host_ip(
+    monkeypatch, backend_parameters
+):
+    """不碰 mooncake 的模型必须一个变量都不多:这条是全集群 73 个 worker 的前提。"""
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base.filter_env_vars", lambda _env: {}
+    )
+    server = _make_vllm_env_server(backend_parameters)
+
+    env = server._get_configured_env(is_distributed=False)
+
+    assert "VLLM_HOST_IP" not in env
+
+
+def test_single_node_with_mooncake_pins_worker_ip(monkeypatch):
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base.filter_env_vars", lambda _env: {}
+    )
+    server = _make_vllm_env_server(
+        [
+            "--kv-transfer-config",
+            '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}',
+        ],
+        worker_ip="10.0.0.145",
+    )
+
+    env = server._get_configured_env(is_distributed=False)
+
+    assert env["VLLM_HOST_IP"] == "10.0.0.145"
+
+
+def test_mooncake_does_not_clobber_user_host_ip(monkeypatch):
+    """用户显式配置的 VLLM_HOST_IP 优先 —— 模型 env 先合进 env,注入必须用 setdefault。"""
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base.filter_env_vars", lambda _env: {}
+    )
+    server = _make_vllm_env_server(
+        [
+            "--kv-transfer-config",
+            '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}',
+        ],
+        model_env={"VLLM_HOST_IP": "10.0.0.99"},
+    )
+
+    env = server._get_configured_env(is_distributed=False)
+
+    assert env["VLLM_HOST_IP"] == "10.0.0.99"
+
+
+def test_mooncake_without_worker_ip_leaves_env_unset(monkeypatch, caplog):
+    """节点没上报地址时宁可不注入并告警,也不要写一个空值进去。"""
+    monkeypatch.setattr(
+        "gpustack.worker.backends.base.filter_env_vars", lambda _env: {}
+    )
+    server = _make_vllm_env_server(
+        [
+            "--kv-transfer-config",
+            '{"kv_connector":"MooncakeStoreConnector","kv_role":"kv_both"}',
+        ],
+        worker_ip="",
+    )
+
+    with caplog.at_level("WARNING"):
+        env = server._get_configured_env(is_distributed=False)
+
+    assert "VLLM_HOST_IP" not in env
+    assert "no address to advertise" in caplog.text
