@@ -1,5 +1,6 @@
 import logging
-from typing import Callable
+import time
+from typing import Callable, Dict
 from gpustack_runtime.deployer import (
     list_workloads,
     WorkloadStatusStateEnum,
@@ -13,6 +14,8 @@ from gpustack.utils.datetimex import parse_iso8601_to_utc
 from gpustack.utils.runtime import is_benchmark_workload
 
 logger = logging.getLogger(__name__)
+
+ORPHAN_CONFIRM_SECONDS = 90
 
 
 class WorkloadCleaner:
@@ -34,10 +37,25 @@ class WorkloadCleaner:
     ):
         self._worker_id_getter = worker_id_getter
         self._clientset_getter = clientset_getter
+        self._orphan_candidates: Dict[str, float] = {}
 
     def cleanup_orphan_workloads(self):
+        # Watch-cache reconnects can be partial; use the API for deletions.
+        try:
+            model_instances_page = self._clientset.model_instances.list(
+                params={"page": -1}, use_cache=False
+            )
+            benchmarks_page = self._clientset.benchmarks.list(
+                params={"page": -1}, use_cache=False
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to list model instances or benchmarks from the API; "
+                f"skipping orphan workload cleanup: {e}"
+            )
+            return
+
         current_instance_names = set()
-        model_instances_page = self._clientset.model_instances.list()
         if model_instances_page.items:
             for model_instance in model_instances_page.items:
                 deployment_metadata = model_instance.get_deployment_metadata(
@@ -47,7 +65,6 @@ class WorkloadCleaner:
                     current_instance_names.add(deployment_metadata.name)
 
         current_benchmark_names = set()
-        benchmarks_page = self._clientset.benchmarks.list()
         if benchmarks_page.items:
             for benchmark in benchmarks_page.items:
                 deployment_metadata = benchmark.get_deployment_metadata()
@@ -55,6 +72,8 @@ class WorkloadCleaner:
                     current_benchmark_names.add(deployment_metadata.name)
 
         workloads = list_workloads()
+        now = time.monotonic()
+        orphan_candidates = {}
         for w in workloads:
             create_at = parse_iso8601_to_utc(w.created_at)
             should_clean_orphan = False
@@ -82,8 +101,24 @@ class WorkloadCleaner:
                 should_clean_orphan, _ = network.is_offline(
                     create_at, envs.WORKER_ORPHAN_WORKLOAD_CLEANUP_GRACE_PERIOD
                 )
-                if w.name not in current_instance_names and should_clean_orphan:
+                if w.name in current_instance_names or not should_clean_orphan:
+                    continue
+
+                # Confirm orphans across two passes before deleting them.
+                first_seen = self._orphan_candidates.get(w.name)
+                if (
+                    first_seen is not None
+                    and now - first_seen >= ORPHAN_CONFIRM_SECONDS
+                ):
                     delete_workload(w.name)
                     logger.info(
                         f"Deleted orphan workload {w.name}, created at {w.created_at}."
                     )
+                else:
+                    orphan_candidates[w.name] = (
+                        first_seen if first_seen is not None else now
+                    )
+                    logger.info(
+                        f"Orphan workload candidate {w.name}, will delete if still orphaned on next pass"
+                    )
+        self._orphan_candidates = orphan_candidates

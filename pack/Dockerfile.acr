@@ -46,6 +46,7 @@ COPY gpustack/worker/backends/lightx2v.py                                    /tm
 COPY gpustack/worker/serve_manager.py                                        /tmp/lx2v-overlay/worker/serve_manager.py
 COPY gpustack/worker/model_meta.py                                           /tmp/lx2v-overlay/worker/model_meta.py
 COPY gpustack/worker/runtime_metrics_aggregator.py                           /tmp/lx2v-overlay/worker/runtime_metrics_aggregator.py
+COPY gpustack/worker/workload_cleaner.py                                     /tmp/lx2v-overlay/worker/workload_cleaner.py
 COPY gpustack/policies/candidate_selectors/lightx2v_resource_fit_selector.py /tmp/lx2v-overlay/policies/candidate_selectors/lightx2v_resource_fit_selector.py
 COPY gpustack/scheduler/scheduler.py                                         /tmp/lx2v-overlay/scheduler/scheduler.py
 # NOTE: scheduler/evaluator.py is deliberately NOT overlaid. Our fork used to
@@ -164,6 +165,7 @@ RUN set -eux; \
         "${GP_DIR}/worker/backends/base.py" \
         "${GP_DIR}/worker/backends/vllm.py" \
         "${GP_DIR}/worker/serve_manager.py" \
+        "${GP_DIR}/worker/workload_cleaner.py" \
         "${GP_DIR}/scheduler/scheduler.py" \
         "${GP_DIR}/scheduler/evaluator.py" \
         "${GP_DIR}/worker/model_meta.py" \
