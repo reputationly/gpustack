@@ -245,17 +245,17 @@ _MUSIC_TASK_TYPES = {"t2m", "cover", "repaint"}
 # Diffusion audio-generation task types served by the vLLM-Omni built-in engine's
 # diffusion models. They map to the engine's POST /v1/tasks/audiogen/ (engine kind
 # "audiogen"): AudioX (t2a sound-effects, v2m/tv2m video->music) and SoulX-Singer
-# (svs singing voice synthesis). Distinct from TTS ("audio" kind) and ACE-Step
-# music ("music" kind); NOTE "t2m" is NOT here — it belongs to ACE-Step
-# (text-to-music). SVC is a later batch. Async like the rest; status/cancel reuse
-# the global /v1/tasks/{id} endpoints.
+# (svs singing voice synthesis) and SoulX-Singer-SVC (svc singing voice
+# conversion). Distinct from TTS ("audio" kind) and ACE-Step music ("music"
+# kind); NOTE "t2m" is NOT here — it belongs to ACE-Step (text-to-music). Async
+# like the rest; status/cancel reuse the global /v1/tasks/{id} endpoints.
 # RETIRED 2026-07: "v2a"/"tv2a" (AudioX video->audio, .wav out) — the video-
 # dubbing product moved to LTX-2.3, and "v2a" now lives in _VIDEO_TASK_TYPES
 # with a new contract (video in -> dubbed video out). "tv2a" is gone entirely
 # (the new v2a takes an optional prompt, no separate with-text type). Drain any
 # queued AudioX v2a tasks BEFORE deploying this change — the sweeper would
 # redispatch them down the video route.
-_AUDIOGEN_TASK_TYPES = {"t2a", "v2m", "tv2m", "svs"}
+_AUDIOGEN_TASK_TYPES = {"t2a", "v2m", "tv2m", "svs", "svc"}
 # Video-EDITING task types served by the Bernini built-in engine (native
 # Bernini-R renderer). These are Bernini-EXCLUSIVE (no LightX2V collision) and
 # map to engine kind "video" via the _engine_kind default (-> POST
@@ -585,7 +585,7 @@ def _output_ext(task_type: str, requested_format: str = "") -> str:
 
     - audio(tts):引擎认 wav/mp3/flac/opus/pcm;未知值直接 400 —— 悄悄回落到 .wav
       会把"命名与字节不一致"重新引回来,而且客户端拿到的还是一份它没要的容器。
-    - audiogen(t2a/v2m/tv2m/svs):引擎走 chat 路径回 base64 WAV,没有容器开关,
+    - audiogen(t2a/v2m/tv2m/svs/svc):引擎走 chat 路径回 base64 WAV,没有容器开关,
       所以只接受 wav(不传也行),别的值 400 而不是产出坏文件。
     - music / image / video:本轮不动(music 固定 .mp3 是既有契约,单独评估再改)。
     """
@@ -1226,9 +1226,9 @@ async def create_video_task(request: Request, user: CurrentUserDep):
     # different output (sound-effect vs music). Backfill audiox_task from task_type
     # for the AudioX modes so a direct caller that sent only task_type (not
     # audiox_task) still routes correctly; a caller-supplied audiox_task wins.
-    # SoulX svs is single-mode (the loaded pipeline determines it), so it needs no
-    # subtype field.
-    if task_type in _AUDIOGEN_TASK_TYPES and task_type != "svs":
+    # SoulX svs/svc are single-mode (the loaded pipeline/config.json determines
+    # it), so they need no subtype field.
+    if task_type in _AUDIOGEN_TASK_TYPES and task_type not in ("svs", "svc"):
         engine_body.setdefault("audiox_task", task_type)
     # task_type is stripped as a control key, but Bernini's server selects its
     # guidance_mode from task_type (v2v/rv2v/r2v -> different guidance paths), so

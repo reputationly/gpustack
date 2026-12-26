@@ -40,11 +40,12 @@ def test_tts_rejects_container_the_engine_cannot_encode():
 
 
 def test_audiogen_is_wav_only():
-    # t2a/v2m/tv2m/svs 走引擎的 chat 路径回 base64 WAV，没有容器开关。
-    assert _output_ext("svs") == ".wav"
-    assert _output_ext("svs", "wav") == ".wav"
-    with pytest.raises(BadRequestException):
-        _output_ext("svs", "mp3")
+    # t2a/v2m/tv2m/svs/svc 走引擎的 chat 路径回 base64 WAV，没有容器开关。
+    for task_type in ("svs", "svc"):
+        assert _output_ext(task_type) == ".wav"
+        assert _output_ext(task_type, "wav") == ".wav"
+        with pytest.raises(BadRequestException):
+            _output_ext(task_type, "mp3")
 
 
 def test_non_audio_kinds_unchanged():
