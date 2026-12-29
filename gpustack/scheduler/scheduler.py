@@ -411,6 +411,7 @@ class Scheduler:
                 )
                 if get_backend(model) in (
                     BackendEnum.VLLM,
+                    BackendEnum.VLLM_OMNI,
                     BackendEnum.ASCEND_MINDIE,
                     BackendEnum.SGLANG,
                 ):
@@ -510,11 +511,21 @@ async def find_candidate(  # noqa: C901
                 config, model, model_instances
             )
         elif model.backend == BackendEnum.VLLM_OMNI:
-            # vLLM-Omni: whole-GPU exclusive; variable card count (1 for small
-            # TTS, 2 for the 8B MOSS models via gpus_per_replica — see selector).
-            candidates_selector = VLLMOmniResourceFitSelector(
-                config, model, model_instances
-            )
+            if model.distributed_inference_across_workers:
+                # Distributed vLLM-Omni uses Ray across workers; its placement
+                # rules match vLLM's multi-worker Ray selector (manual GPU IDs,
+                # gpus_per_replica, VRAM/RAM claims, one distributed instance
+                # per worker).
+                candidates_selector = VLLMResourceFitSelector(
+                    config, model, model_instances
+                )
+            else:
+                # Single-node vLLM-Omni: whole-GPU exclusive; variable card
+                # count (1 for small TTS, 2 for the 8B MOSS models via
+                # gpus_per_replica — see selector).
+                candidates_selector = VLLMOmniResourceFitSelector(
+                    config, model, model_instances
+                )
         else:
             candidates_selector = CustomBackendResourceFitSelector(
                 config, model, model_instances

@@ -82,6 +82,7 @@ COPY gpustack/http_proxy/strategies.py                                       /tm
 COPY gpustack/migrations/versions/2026_07_05_2230-e1f2a3b4c5d6_add_video_generation_tasks.py /tmp/lx2v-overlay/migrations/versions/2026_07_05_2230-e1f2a3b4c5d6_add_video_generation_tasks.py
 COPY gpustack/migrations/versions/2026_08_11_1030-f3a1b2c4d5e7_add_video_task_progress.py     /tmp/lx2v-overlay/migrations/versions/2026_08_11_1030-f3a1b2c4d5e7_add_video_task_progress.py
 COPY gpustack/routes/routes.py                                               /tmp/lx2v-overlay/routes/routes.py
+COPY gpustack/routes/models.py                                               /tmp/lx2v-overlay/routes/models.py
 COPY gpustack/routes/token.py                                                /tmp/lx2v-overlay/routes/token.py
 COPY gpustack/routes/model_provider.py                                       /tmp/lx2v-overlay/routes/model_provider.py
 # Runtime config persistence: PUT /v2/config now writes to the runtime_configs

@@ -3,13 +3,15 @@ import os
 from typing import Optional, List, Dict, Tuple
 
 from gpustack.schemas.models import ModelInstanceDeploymentMetadata
+from gpustack.utils import network
 from gpustack.utils.command import (
     extend_args_no_exist,
+    find_parameter,
     format_backend_parameters,
     is_parameter_key,
 )
 from gpustack.utils.envs import sanitize_env
-from gpustack.worker.backends.base import InferenceServer
+from gpustack.worker.backends.base import InferenceServer, is_ascend
 
 from gpustack_runtime import envs as runtime_envs
 from gpustack_runtime.deployer import (
@@ -17,6 +19,7 @@ from gpustack_runtime.deployer import (
     ContainerEnv,
     ContainerExecution,
     ContainerMount,
+    ContainerPort,
     ContainerProfileEnum,
     WorkloadPlan,
     create_workload,
@@ -109,6 +112,8 @@ class VLLMOmniServer(InferenceServer):
         deployment_metadata = self._get_deployment_metadata()
 
         env = self._get_configured_env()
+        if deployment_metadata.distributed:
+            self._apply_ray_env(env)
         # Keep the engine air-gapped: never reach out to HF/ModelScope at runtime.
         # Auxiliary models (codecs, T5/CLIP for AudioX, MOSS-Audio-Tokenizer) are
         # pre-filled into the HF cache on NFS and loaded offline.
@@ -131,6 +136,7 @@ class VLLMOmniServer(InferenceServer):
         command_args, injected = self._build_command_args(
             port=self._get_serving_port(),
             entrypoint=command,
+            is_distributed=deployment_metadata.distributed,
         )
 
         try:
@@ -202,6 +208,75 @@ class VLLMOmniServer(InferenceServer):
             ports=ports,
         )
 
+        sidecar_container = None
+        if deployment_metadata.distributed:
+            # vLLM-Omni's diffusion MP executor is local-only. Distributed
+            # instances therefore use Ray, mirroring the vLLM backend's
+            # ray-head/follower contract (same sidecar name and port range).
+            if deployment_metadata.distributed_follower:
+                ray_command, ray_command_args, ray_ports = (
+                    self._build_ray_configuration(is_leader=False)
+                )
+                ray_command, ray_command_args = self._override_entrypoint(
+                    ray_command,
+                    ray_command_args,
+                    command_script,
+                )
+                run_container.execution.command = ray_command
+                run_container.execution.args = ray_command_args
+                run_container.ports = ray_ports
+            elif deployment_metadata.distributed_leader:
+                run_container.mounts.append(
+                    ContainerMount(
+                        path="/tmp",
+                        volume="tmp-volume",
+                    ),
+                )
+
+                ray_command, ray_command_args, ray_ports = (
+                    self._build_ray_configuration(is_leader=True)
+                )
+                ray_command, ray_command_args = self._override_entrypoint(
+                    ray_command,
+                    ray_command_args,
+                    command_script,
+                )
+
+                # Ray head logs go to the sidecar's stderr; keep the main
+                # vLLM-Omni container's log stream free of Ray worker noise.
+                sidecar_envs = list(run_container.envs)
+                ray_stderr_found = False
+                for i, e in enumerate(sidecar_envs):
+                    if e.name == "RAY_LOG_TO_STDERR":
+                        sidecar_envs[i] = ContainerEnv(
+                            name="RAY_LOG_TO_STDERR", value="1"
+                        )
+                        ray_stderr_found = True
+                        break
+                if not ray_stderr_found:
+                    sidecar_envs.append(
+                        ContainerEnv(name="RAY_LOG_TO_STDERR", value="1")
+                    )
+
+                sidecar_container = Container(
+                    image=image,
+                    name="ray-head",
+                    profile=ContainerProfileEnum.RUN,
+                    restart_policy=ContainerRestartPolicyEnum.NEVER,
+                    execution=ContainerExecution(
+                        privileged=True,
+                        command=ray_command,
+                        command_script=command_script,
+                        args=ray_command_args,
+                        run_as_user=container_config.user,
+                        run_as_group=container_config.group,
+                    ),
+                    envs=sidecar_envs,
+                    resources=run_container.resources,
+                    mounts=run_container.mounts,
+                    ports=ray_ports,
+                )
+
         logger.info(
             f"Creating vLLM-Omni container workload: {deployment_metadata.name}"
         )
@@ -219,7 +294,11 @@ class VLLMOmniServer(InferenceServer):
             name=deployment_metadata.name,
             host_network=True,
             shm_size=int(container_config.shm_size_gib * (1 << 30)),
-            containers=[run_container],
+            containers=(
+                [run_container]
+                if not sidecar_container
+                else [run_container, sidecar_container]
+            ),
             run_as_user=container_config.user,
             run_as_group=container_config.group,
         )
@@ -275,7 +354,10 @@ class VLLMOmniServer(InferenceServer):
         return paths
 
     def _build_command_args(
-        self, port: int, entrypoint: Optional[List[str]] = None
+        self,
+        port: int,
+        entrypoint: Optional[List[str]] = None,
+        is_distributed: bool = False,
     ) -> Tuple[List[str], List[str]]:
         # The command IS the engine CLI: ``vllm serve <model> --omni``. The model
         # path is the positional arg (bind-mounted host==container). Unlike
@@ -321,6 +403,23 @@ class VLLMOmniServer(InferenceServer):
             ("--host", self._worker.ip),
             ("--port", str(port)),
         )
+
+        # vLLM-Omni's diffusion MP executor only spawns local workers. A
+        # distributed instance therefore has to use Ray; add the flag when
+        # omitted and reject explicit non-Ray values before the Ray sidecar
+        # contract in _create_workload is reached.
+        if is_distributed:
+            distributed_backend = find_parameter(
+                arguments, ["distributed-executor-backend"]
+            )
+            if distributed_backend is None:
+                arguments.extend(["--distributed-executor-backend", "ray"])
+            elif distributed_backend.strip().lower() != "ray":
+                raise ValueError(
+                    "vLLM-Omni distributed inference only supports "
+                    "--distributed-executor-backend ray, got "
+                    f"{distributed_backend!r}."
+                )
 
         # --trust-remote-code: inject by DEFAULT so every vLLM-Omni model that
         # loads transformers remote code or a --deploy-config pipeline (Qwen3-TTS /
@@ -390,3 +489,99 @@ class VLLMOmniServer(InferenceServer):
         )
 
         return arguments, injected
+
+    def _apply_ray_env(self, env: Dict[str, str]) -> None:
+        """Set the env shared by the main container and the Ray head sidecar."""
+        env["VLLM_HOST_IP"] = self._worker.ip
+        ports = self._model_instance.ports or []
+        if len(ports) > 1:
+            # _assign_ports reserves a connecting port after the HTTP port for
+            # distributed instances; keep vLLM's internal init port off it.
+            env["VLLM_PORT"] = str(ports[-1])
+        env["RAY_LOG_TO_STDERR"] = env.pop("RAY_LOG_TO_STDERR", "0")
+        env["RAY_BACKEND_LOG_LEVEL"] = env.pop("RAY_BACKEND_LOG_LEVEL", "warning")
+
+        if is_ascend(self._get_selected_gpu_devices()):
+            if "HCCL_SOCKET_IFNAME" not in env:
+                env["HCCL_IF_IP"] = self._worker.ip
+                env["HCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
+                env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
+                env["TP_SOCKET_IFNAME"] = self._worker.ifname
+            return
+
+        if "NCCL_SOCKET_IFNAME" not in env:
+            env["NCCL_SOCKET_IFNAME"] = f"={self._worker.ifname}"
+        if "GLOO_SOCKET_IFNAME" not in env:
+            env["GLOO_SOCKET_IFNAME"] = self._worker.ifname
+
+    def _build_ray_configuration(
+        self,
+        is_leader: bool,
+    ) -> Tuple[List[str], List[str], Optional[List[ContainerPort]]]:
+        """Build the Ray head/follower command, args and ports.
+
+        Mirrors VLLMServer._build_ray_configuration so both backends share the
+        same GPUStack Ray port-range and sidecar naming contract.
+        """
+        start, end = network.parse_port_range(self._config.ray_port_range)
+        gcs_server_port = start
+        dashboard_port = start + 2
+        dashboard_grpc_port = start + 3
+        dashboard_agent_grpc_port = start + 4
+        dashboard_agent_listen_port = start + 5
+        metrics_export_port = start + 6
+        node_manager_port = start + 7
+        object_manager_port = start + 8
+        raylet_runtime_env_agent_port = start + 9
+        worker_port_min = start + 10
+        worker_port_max = end
+
+        command = ["ray", "start"]
+        arguments = [
+            "--block",
+            "--disable-usage-stats",
+            "--verbose",
+            f"--node-manager-port={node_manager_port}",
+            f"--object-manager-port={object_manager_port}",
+            f"--runtime-env-agent-port={raylet_runtime_env_agent_port}",
+            f"--dashboard-agent-grpc-port={dashboard_agent_grpc_port}",
+            f"--dashboard-agent-listen-port={dashboard_agent_listen_port}",
+            f"--metrics-export-port={metrics_export_port}",
+            f"--min-worker-port={worker_port_min}",
+            f"--max-worker-port={worker_port_max}",
+            f"--node-ip-address={self._worker.ip}",
+        ]
+        ports = [
+            ContainerPort(internal=port)
+            for port in [
+                dashboard_grpc_port,
+                dashboard_agent_grpc_port,
+                dashboard_agent_listen_port,
+                metrics_export_port,
+                node_manager_port,
+                object_manager_port,
+                raylet_runtime_env_agent_port,
+            ]
+        ]
+
+        if is_leader:
+            arguments.extend(
+                [
+                    "--head",
+                    f"--port={gcs_server_port}",
+                    f"--dashboard-host={self._worker.ip}",
+                    f"--dashboard-port={dashboard_port}",
+                ]
+            )
+            ports.extend(
+                [
+                    ContainerPort(internal=port)
+                    for port in [gcs_server_port, dashboard_port]
+                ]
+            )
+        else:
+            arguments.append(
+                f"--address={self._model_instance.worker_ip}:{gcs_server_port}"
+            )
+
+        return command, arguments, ports
