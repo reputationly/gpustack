@@ -24,6 +24,11 @@ def _install_fake_scheduler(monkeypatch, used):
     monkeypatch.setattr(
         scheduler, "VLLMOmniResourceFitSelector", make_selector("vllm_omni")
     )
+    monkeypatch.setattr(
+        scheduler,
+        "DistributedVLLMOmniResourceFitSelector",
+        make_selector("distributed_vllm_omni"),
+    )
 
     class FakeFilterChain:
         def __init__(self, filters):
@@ -70,7 +75,7 @@ def _install_fake_scheduler(monkeypatch, used):
 @pytest.mark.parametrize(
     "backend,distributed,expected_selector",
     [
-        (BackendEnum.VLLM_OMNI, True, "vllm"),
+        (BackendEnum.VLLM_OMNI, True, "distributed_vllm_omni"),
         (BackendEnum.VLLM_OMNI, False, "vllm_omni"),
         (BackendEnum.VLLM, True, "vllm"),
     ],

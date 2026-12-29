@@ -334,36 +334,59 @@ def test_vllm_omni_ray_follower_workload_runs_ray_start(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "backend,distributed,params,raises",
+    "backend,distributed,params,gpus_per_replica,raises",
     [
         (
             BackendEnum.VLLM_OMNI,
             True,
             ["--distributed-executor-backend", "ray"],
+            16,
             False,
         ),
         (
             BackendEnum.VLLM_OMNI,
             True,
             ["--distributed-executor-backend=ray"],
+            16,
             False,
         ),
         (
             BackendEnum.VLLM_OMNI,
             True,
             ["--distributed-executor-backend", "mp"],
+            16,
             True,
         ),
-        (BackendEnum.VLLM_OMNI, True, None, True),
-        (BackendEnum.VLLM_OMNI, False, None, False),
-        (BackendEnum.VLLM, True, ["--distributed-executor-backend", "mp"], False),
+        (BackendEnum.VLLM_OMNI, True, None, 16, True),
+        (
+            BackendEnum.VLLM_OMNI,
+            True,
+            ["--distributed-executor-backend", "ray"],
+            None,
+            True,
+        ),
+        (BackendEnum.VLLM_OMNI, False, None, None, False),
+        (
+            BackendEnum.VLLM,
+            True,
+            ["--distributed-executor-backend", "mp"],
+            None,
+            False,
+        ),
     ],
 )
-def test_validate_vllm_omni_distributed_ray(backend, distributed, params, raises):
+def test_validate_vllm_omni_distributed_ray(
+    backend, distributed, params, gpus_per_replica, raises
+):
     model = types.SimpleNamespace(
         backend=backend,
         distributed_inference_across_workers=distributed,
         backend_parameters=params,
+        gpu_selector=(
+            types.SimpleNamespace(gpus_per_replica=gpus_per_replica)
+            if gpus_per_replica
+            else None
+        ),
     )
 
     if raises:

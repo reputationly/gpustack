@@ -45,6 +45,7 @@ from gpustack.policies.candidate_selectors.acestep_resource_fit_selector import 
     ACEStepResourceFitSelector,
 )
 from gpustack.policies.candidate_selectors.vllm_omni_resource_fit_selector import (
+    DistributedVLLMOmniResourceFitSelector,
     VLLMOmniResourceFitSelector,
 )
 from gpustack.policies.candidate_selectors.bernini_resource_fit_selector import (
@@ -512,11 +513,11 @@ async def find_candidate(  # noqa: C901
             )
         elif model.backend == BackendEnum.VLLM_OMNI:
             if model.distributed_inference_across_workers:
-                # Distributed vLLM-Omni uses Ray across workers; its placement
-                # rules match vLLM's multi-worker Ray selector (manual GPU IDs,
-                # gpus_per_replica, VRAM/RAM claims, one distributed instance
-                # per worker).
-                candidates_selector = VLLMResourceFitSelector(
+                # Distributed vLLM-Omni uses Ray across workers. Its selector
+                # honors gpus_per_replica for automatic grouping (replica count
+                # drives scale-out), manual GPU selection and worker-exclusive
+                # Ray placement.
+                candidates_selector = DistributedVLLMOmniResourceFitSelector(
                     config, model, model_instances
                 )
             else:

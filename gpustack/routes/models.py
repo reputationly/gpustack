@@ -586,6 +586,20 @@ def validate_vllm_omni_distributed_ray(
             )
         )
 
+    gpu_selector = getattr(model_in, "gpu_selector", None)
+    if (
+        gpu_selector is None
+        or not gpu_selector.gpus_per_replica
+        or gpu_selector.gpus_per_replica <= 0
+    ):
+        raise BadRequestException(
+            message=(
+                "vLLM-Omni distributed inference requires "
+                "gpu_selector.gpus_per_replica to declare the GPU count of one "
+                "Ray replica (for example 16 for 4 nodes x 4 GPUs)."
+            )
+        )
+
 
 async def assert_cluster_belongs_to_org(
     ctx: TenantContext,
