@@ -45,6 +45,7 @@ from gpustack.policies.candidate_selectors.acestep_resource_fit_selector import 
     ACEStepResourceFitSelector,
 )
 from gpustack.policies.candidate_selectors.vllm_omni_resource_fit_selector import (
+    DistributedVLLMOmniResourceFitSelector,
     VLLMOmniResourceFitSelector,
 )
 from gpustack.policies.candidate_selectors.bernini_resource_fit_selector import (
@@ -411,6 +412,7 @@ class Scheduler:
                 )
                 if get_backend(model) in (
                     BackendEnum.VLLM,
+                    BackendEnum.VLLM_OMNI,
                     BackendEnum.ASCEND_MINDIE,
                     BackendEnum.SGLANG,
                 ):
@@ -510,11 +512,21 @@ async def find_candidate(  # noqa: C901
                 config, model, model_instances
             )
         elif model.backend == BackendEnum.VLLM_OMNI:
-            # vLLM-Omni: whole-GPU exclusive; variable card count (1 for small
-            # TTS, 2 for the 8B MOSS models via gpus_per_replica — see selector).
-            candidates_selector = VLLMOmniResourceFitSelector(
-                config, model, model_instances
-            )
+            if model.distributed_inference_across_workers:
+                # Distributed vLLM-Omni uses Ray across workers. Its selector
+                # honors gpus_per_replica for automatic grouping (replica count
+                # drives scale-out), manual GPU selection and worker-exclusive
+                # Ray placement.
+                candidates_selector = DistributedVLLMOmniResourceFitSelector(
+                    config, model, model_instances
+                )
+            else:
+                # Single-node vLLM-Omni: whole-GPU exclusive; variable card
+                # count (1 for small TTS, 2 for the 8B MOSS models via
+                # gpus_per_replica — see selector).
+                candidates_selector = VLLMOmniResourceFitSelector(
+                    config, model, model_instances
+                )
         else:
             candidates_selector = CustomBackendResourceFitSelector(
                 config, model, model_instances

@@ -218,6 +218,60 @@ def _is_h3_video_deployment(model) -> bool:
     return is_video_model(model)
 
 
+# Tokens that positively identify a MAGI-2 video deployment in the launch argv
+# or the weight path. There is deliberately NO `is_video_model` fallback like
+# _is_h3_video_deployment has: every vLLM-Omni video model (H3 included) carries
+# the video category, so the category proves nothing about MAGI-2's input
+# contract.
+_MAGI2_SOURCE_TOKENS = (
+    "magi2videopipeline",
+    "magi-2",
+    "magi_2",
+    "magi2",
+)
+
+
+def _backend_argv_text(parameters) -> str:
+    """Flatten a deployment's argv/backend_parameters into one haystack string.
+
+    Handles the normal list-of-argv-tokens shape (``["--model-class-name",
+    "Magi2VideoPipeline"]``), the single-token ``--flag=value`` shape, and a
+    raw string (older stored rows / direct callers) so a tokenized value is
+    never split character-by-character by ``" ".join``.
+    """
+    if isinstance(parameters, str):
+        return parameters
+    if not parameters:
+        return ""
+    return " ".join(str(p) for p in parameters)
+
+
+def _is_magi2_video_deployment(model) -> bool:
+    """Positive evidence that this vLLM-Omni deployment serves MAGI-2 video.
+
+    Requires BOTH the vLLM-Omni backend (MAGI-2 runs as a custom pipeline
+    there) AND positive evidence from what the deployment actually loads:
+    ``--model-class-name Magi2VideoPipeline`` in the launch argv or a MAGI-2
+    token in the weight path. The display name is operator-chosen and
+    categories are shared with other vLLM-Omni video models (H3), so neither
+    counts on its own.
+
+    Fails CLOSED: no evidence means "not MAGI-2" and the historical caps /
+    H3 handling apply. The relaxed MAGI-2 caps must never be handed to an H3
+    model, and unlike _is_h3_video_deployment this detector has no
+    is_video_model escape hatch for that reason.
+    """
+    if getattr(model, "backend", None) != BackendEnum.VLLM_OMNI:
+        return False
+    haystack = " ".join(
+        [
+            getattr(model, "model_source_key", None) or "",
+            _backend_argv_text(getattr(model, "backend_parameters", None)),
+        ]
+    ).lower()
+    return any(token in haystack for token in _MAGI2_SOURCE_TOKENS)
+
+
 #   facade task_type -> (extra_params.task, extra_params.frame_indices)
 _H3_TASK_MAP = {
     "t2v": ("t2va", None),
@@ -403,6 +457,36 @@ _TASK_INPUT_CAPS = {
 # Total reference cap across all modalities (engine: "at most 12 total").
 _H3_REF2VA_MAX_TOTAL_REFS = 12
 
+# MAGI-2 (vLLM-Omni Magi2VideoPipeline) input contract. Only these three task
+# types are served:
+#   t2v  — text only (no media)
+#   i2v  — exactly one image, injected as first_frame=0
+#   r2va — <=50 reference images (51 only when a first frame is declared),
+#          <=10 reference videos, <=10 standalone audios, at least one media
+#          item. Audio-only is legal. There is NO H3 12-reference total cap.
+# The pipeline has no last-frame/keyframe temporal conditioning, so l2va/flf2v
+# are rejected by _check_magi2_task_type; any last_frame/editing/mask input is
+# rejected by _check_magi2_input_constraints.
+_MAGI2_TASK_TYPES = {"t2v", "i2v", "r2va"}
+_MAGI2_REF2VA_TASK_TYPE = "r2va"
+_MAGI2_MAX_REFERENCE_IMAGES = 50
+_MAGI2_MAX_IMAGES = _MAGI2_MAX_REFERENCE_IMAGES + 1  # + optional first frame
+_MAGI2_MAX_VIDEOS = 10
+_MAGI2_MAX_AUDIOS = 10
+_MAGI2_INPUT_CAPS = {
+    "image": _MAGI2_MAX_IMAGES,
+    "video": _MAGI2_MAX_VIDEOS,
+    "audio": _MAGI2_MAX_AUDIOS,
+}
+# /v1/videos/inputs has no first_frame context and the first frame is just
+# another image slot, so uploads are capped at the 50 reference images. i2v
+# stays at one image.
+_MAGI2_UPLOAD_CAPS = {
+    "image": _MAGI2_MAX_REFERENCE_IMAGES,
+    "video": _MAGI2_MAX_VIDEOS,
+    "audio": _MAGI2_MAX_AUDIOS,
+}
+
 
 # Fields that are multi ONLY where a task-type override grants it. They live in
 # _MULTI_INPUT_FIELDS so the plumbing can comma-join them, but their DEFAULT cap
@@ -412,8 +496,23 @@ _H3_REF2VA_MAX_TOTAL_REFS = 12
 _TASK_SCOPED_MULTI_FIELDS = {"audio", "video"}
 
 
-def _input_cap(field: str, task_type: str) -> int:
-    """Max number of files allowed for a facade input field under this task."""
+def _input_cap(field: str, task_type: str, model=None, *, upload: bool = False) -> int:
+    """Max number of files allowed for a facade input field under this task.
+
+    ``model`` is optional and only changes caps for a positively identified
+    MAGI-2 deployment; callers that omit it keep the historical
+    model-agnostic caps (H3 r2va 9/3/3, i2i 9 images, ...). ``upload`` selects
+    the upload-endpoint ceiling for MAGI-2 r2va images (50, reserving the
+    optional 51st slot for a first frame at submit time).
+    """
+    if model is not None and _is_magi2_video_deployment(model):
+        if task_type == _MAGI2_REF2VA_TASK_TYPE:
+            caps = _MAGI2_UPLOAD_CAPS if upload else _MAGI2_INPUT_CAPS
+            override = caps.get(field)
+            if override is not None:
+                return override
+        elif task_type == "i2v" and field == "image":
+            return 1
     override = _TASK_INPUT_CAPS.get(task_type, {}).get(field)
     if override is not None:
         return override
@@ -779,7 +878,154 @@ def _as_ref_list(value: Any) -> List[Any]:
     return [value]
 
 
-def _check_input_constraints(counts: Dict[str, int], task_type: str = "") -> None:
+def _magi2_excluded_first_frame_index(extra_params: Any) -> Optional[int]:
+    """Image index reserved as MAGI-2's first frame (None when none declared).
+
+    ``extra_params.first_frame`` is an image index (int), True (= index 0), or
+    False (= reference-only mode). Only a declared/selected first frame earns
+    the 51st image slot; otherwise every image is a reference (max 50).
+    Non-dict extra_params and values outside the contract are treated as "not
+    declared" here without raising — the engine/shim owns value validation.
+    """
+    if not isinstance(extra_params, dict):
+        return None
+    if "first_frame" not in extra_params:
+        return None
+    value = extra_params.get("first_frame")
+    if isinstance(value, bool):
+        return 0 if value else None
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _check_magi2_task_type(task_type: str, model_name: str = "") -> None:
+    """Reject every task type MAGI-2 cannot serve, before queue/row work.
+
+    MUST run before the H3-only guard in create_video_task:
+    _is_h3_video_deployment has an is_video_model fallback that returns True
+    for any video-category model, MAGI-2 included, so the H3 guard would
+    otherwise wave l2va/flf2v through on a MAGI-2 deployment. The message says
+    explicitly that MAGI-2 has no last-frame/keyframe temporal conditioning so
+    a last-frame request is never silently rendered as a first-frame one.
+
+    A MAGI-2 deployment has no other capabilities at all, so non-video task
+    types (t2i, tts, cover, ...) are rejected here as well instead of being
+    dispatched to an endpoint the pipeline does not serve.
+    """
+    if task_type in _MAGI2_TASK_TYPES:
+        return
+    target = f"model '{model_name}'" if model_name else "a MAGI-2 model"
+    raise BadRequestException(
+        message=(
+            f"task_type '{task_type}' is not supported by {target}: MAGI-2 "
+            "supports only t2v, i2v and r2va; MAGI-2 has no last-frame/"
+            "keyframe temporal conditioning (l2va/flf2v are not supported)"
+        ),
+        is_openai_exception=True,
+    )
+
+
+def _check_magi2_input_constraints(
+    counts: Dict[str, int], task_type: str, extra_params: Any = None
+) -> None:
+    """MAGI-2 admission caps, mirroring its native pipeline contract.
+
+    Unlike H3 there is no 12-total-reference cap: r2va may carry up to 50
+    reference images (51 including a declared first frame), 10 videos and 10
+    standalone audios, and audio-only is valid. t2v is text-only, i2v is
+    first-frame-only, and every other media field (last_frame, masks, source
+    video, ...) is rejected because MAGI-2 has no temporal-conditioning or
+    editing entry through this facade.
+    """
+    if task_type == "t2v":
+        media = {f: n for f, n in counts.items() if n}
+        if media:
+            raise BadRequestException(
+                message=(
+                    "MAGI-2 t2v accepts no media inputs; got "
+                    + ", ".join(f"{field}={n}" for field, n in sorted(media.items()))
+                ),
+                is_openai_exception=True,
+            )
+        return
+    if task_type == "i2v":
+        image_n = counts.get("image", 0)
+        other = {f: n for f, n in counts.items() if f != "image" and n}
+        if image_n != 1:
+            raise BadRequestException(
+                message=(
+                    f"MAGI-2 i2v requires exactly one 'image' input, got {image_n}"
+                ),
+                is_openai_exception=True,
+            )
+        if other:
+            raise BadRequestException(
+                message=(
+                    "MAGI-2 i2v accepts only one image and no other media; got "
+                    + ", ".join(f"{field}={n}" for field, n in sorted(other.items()))
+                ),
+                is_openai_exception=True,
+            )
+        return
+    if task_type != _MAGI2_REF2VA_TASK_TYPE:
+        return
+    unsupported = {
+        f: n for f, n in counts.items() if f not in ("image", "video", "audio") and n
+    }
+    if unsupported:
+        raise BadRequestException(
+            message=(
+                "MAGI-2 r2va accepts only image/video/audio references "
+                "(MAGI-2 has no last-frame/keyframe temporal conditioning); got "
+                + ", ".join(f"{field}={n}" for field, n in sorted(unsupported.items()))
+            ),
+            is_openai_exception=True,
+        )
+    first_frame_idx = _magi2_excluded_first_frame_index(extra_params)
+    image_cap = (
+        _MAGI2_MAX_IMAGES
+        if first_frame_idx is not None
+        else _MAGI2_MAX_REFERENCE_IMAGES
+    )
+    image_n = counts.get("image", 0)
+    if image_n > image_cap:
+        if first_frame_idx is None:
+            detail = (
+                f"max {_MAGI2_MAX_REFERENCE_IMAGES} without a first frame; "
+                "pass extra_params.first_frame to use the 51st image slot"
+            )
+        else:
+            detail = f"max {_MAGI2_MAX_IMAGES} including the first frame"
+        raise BadRequestException(
+            message=(f"Too many 'image' inputs for MAGI-2 r2va: {image_n} ({detail})"),
+            is_openai_exception=True,
+        )
+    for field, cap in (
+        ("video", _MAGI2_MAX_VIDEOS),
+        ("audio", _MAGI2_MAX_AUDIOS),
+    ):
+        n = counts.get(field, 0)
+        if n > cap:
+            raise BadRequestException(
+                message=(f"Too many '{field}' inputs for MAGI-2 r2va: {n} (max {cap})"),
+                is_openai_exception=True,
+            )
+    if not sum(counts.get(f, 0) for f in ("image", "video", "audio")):
+        raise BadRequestException(
+            message=(
+                "MAGI-2 r2va requires at least one image, video, or audio " "reference"
+            ),
+            is_openai_exception=True,
+        )
+
+
+def _check_input_constraints(
+    counts: Dict[str, int],
+    task_type: str = "",
+    model=None,
+    extra_params: Any = None,
+) -> None:
     """Cross-field + per-field cardinality constraints on a submit's input_refs.
     ``counts`` maps a facade field to how many items it carries. ``task_type``
     scopes the src_video allowance: only mv2v/ads2v may carry two videos.
@@ -788,7 +1034,19 @@ def _check_input_constraints(counts: Dict[str, int], task_type: str = "") -> Non
     only _MULTI_INPUT_FIELDS may carry more than one item (up to
     _MAX_INPUT_IMAGES). Enforced BEFORE any expensive work so a bad combo fails
     fast instead of wasting queue/GPU.
+
+    ``model`` (optional) switches to model-aware admission: a positively
+    identified MAGI-2 deployment gets its own task-type guards and r2va caps,
+    and ``extra_params`` carries the caller's first_frame declaration so 51
+    images are allowed only when a first frame is selected. Omitting ``model``
+    keeps the historical H3/generic behaviour exactly (9/3/3/12 + at least one
+    image or video for r2va).
     """
+    if model is not None and _is_magi2_video_deployment(model):
+        _check_magi2_task_type(task_type, getattr(model, "name", "") or "")
+        if task_type in _MAGI2_TASK_TYPES:
+            _check_magi2_input_constraints(counts, task_type, extra_params)
+            return
     if counts.get("image_mask", 0) and counts.get("image", 0) != 1:
         # Reject both "mask + many images" and "mask + no image" (the latter
         # would submit image_mask_path with no image_path).
@@ -815,7 +1073,7 @@ def _check_input_constraints(counts: Dict[str, int], task_type: str = "") -> Non
             is_openai_exception=True,
         )
     for field, n in counts.items():
-        cap = _input_cap(field, task_type)
+        cap = _input_cap(field, task_type, model)
         if n > cap:
             raise BadRequestException(
                 message=(
@@ -838,19 +1096,46 @@ def _check_input_constraints(counts: Dict[str, int], task_type: str = "") -> Non
                 ),
                 is_openai_exception=True,
             )
+        # H3 Ref2VA still requires at least one image or video reference
+        # (matching new-api/UI); only MAGI-2's r2va allows audio-only, and
+        # that is handled in the model-aware branch above. Do not relax this
+        # for the historical r2va path.
+        if not counts.get("image", 0) and not counts.get("video", 0):
+            raise BadRequestException(
+                message=(
+                    f"task_type '{task_type}' requires at least one image or "
+                    "video reference (audio-only is not supported)"
+                ),
+                is_openai_exception=True,
+            )
 
 
 def _resolve_input_refs(
-    input_refs: Any, user_id: int, task_type: str = ""
+    input_refs: Any,
+    user_id: int,
+    task_type: str = "",
+    model=None,
+    extra_params: Any = None,
 ) -> Dict[str, str]:
     """Validate the caller's pre-materialized NFS input refs and map them to
     engine path fields → {engine_field: comma-joined absolute path(s)}.
 
     input_refs shape: {"image": [rel, ...], "last_frame": [rel], ...} with keys
     in _INPUT_FIELDS. Used by the new-api path, which pre-materializes every
-    input onto shared NFS.
+    input onto shared NFS. ``model``/``extra_params`` are forwarded to
+    _check_input_constraints for model-aware caps (MAGI-2 r2va first_frame
+    image budget); existing positional callers are unaffected.
     """
     if input_refs is None:
+        # MAGI-2's task/media constraints must still run when the caller sends
+        # no input_refs at all: i2v without its one image and r2va without any
+        # media are clean 400s here, not requests that reach the engine. Other
+        # models keep the historical early return (existing H3 callers rely on
+        # it and their admission lives elsewhere).
+        if model is not None and _is_magi2_video_deployment(model):
+            _check_input_constraints(
+                {}, task_type, model=model, extra_params=extra_params
+            )
         return {}
     if not isinstance(input_refs, dict):
         raise BadRequestException(
@@ -858,7 +1143,12 @@ def _resolve_input_refs(
         )
     root = _output_root()
     per_field = {f: _as_ref_list(input_refs.get(f)) for f in _INPUT_FIELDS}
-    _check_input_constraints({f: len(v) for f, v in per_field.items()}, task_type)
+    _check_input_constraints(
+        {f: len(v) for f, v in per_field.items()},
+        task_type,
+        model=model,
+        extra_params=extra_params,
+    )
     overrides: Dict[str, str] = {}
     for field, (engine_field, _ext) in _INPUT_FIELDS.items():
         refs = per_field[field]
@@ -1031,6 +1321,100 @@ def _backfill_h3_engine_params(
         extra_params.setdefault("frame_indices", list(frame_indices))
 
 
+def _comma_path_count(value: Any) -> int:
+    """Count non-empty paths in a comma-joined engine path field."""
+    if isinstance(value, (list, tuple)):
+        return sum(1 for item in value if item)
+    if not isinstance(value, str):
+        return 0
+    return sum(1 for part in value.split(",") if part.strip())
+
+
+def _magi2_default_reference_groups(
+    engine_body: Mapping[str, Any], first_frame: Any
+) -> List[Dict[str, Any]]:
+    """Build MAGI-2's explicit default reference groups.
+
+    Order is images (excluding the declared first-frame index) → videos
+    WITHOUT their own audio track → standalone audios. Shapes follow the
+    native contract: ``{"image": i}`` / ``{"video": j}`` / ``{"audio": k}``.
+    Video groups deliberately omit ``"audio": "track"``: GPUStack's r2va
+    semantics reference only media the caller explicitly supplied, matching
+    H3's "user references only" behaviour. Callers who want a video's own
+    track pass explicit ``reference_groups`` (e.g.
+    ``{"video": 0, "audio": "track"}``), which the backfill preserves
+    verbatim.
+    """
+    n_images = _comma_path_count(engine_body.get("image_path"))
+    n_videos = _comma_path_count(engine_body.get("video_path"))
+    n_audios = _comma_path_count(engine_body.get("audio_path"))
+    exclude: Optional[int] = None
+    if isinstance(first_frame, bool):
+        exclude = 0 if first_frame else None
+    elif isinstance(first_frame, int):
+        exclude = first_frame
+    groups: List[Dict[str, Any]] = []
+    for i in range(n_images):
+        if exclude is not None and i == exclude:
+            continue
+        groups.append({"image": i})
+    for j in range(n_videos):
+        groups.append({"video": j})
+    for k in range(n_audios):
+        groups.append({"audio": k})
+    return groups
+
+
+def _backfill_magi2_engine_params(
+    engine_body: Dict[str, Any], task_type: str, model=None
+) -> None:
+    """Translate our task_type into MAGI-2's nested extra_params.
+
+    Called INSTEAD of _backfill_h3_engine_params for a positively identified
+    MAGI-2 deployment, so no H3-only ``extra_params.task`` / ``frame_indices``
+    is ever injected (MAGI-2 has neither concept).
+
+    - i2v: reserve image 0 as the first frame unless the caller declared
+      ``extra_params.first_frame``.
+    - r2va: default ``first_frame=False`` (reference mode, so a single
+      reference image is NOT silently promoted to a first frame by the native
+      default when reference_groups is absent) and synthesize explicit
+      default ``reference_groups`` when the caller did not supply them.
+      Caller values are never overwritten: explicit first_frame and
+      reference_groups (including ``{"video": j, "audio": "track"}``) pass
+      through verbatim, and an explicit first_frame index is excluded from
+      the synthesized image groups.
+    - t2v: text only; no media parameters added.
+
+    ``extra_params`` always stays nested (never a top-level field), matching
+    the engine wire contract. A non-dict caller value is replaced with a
+    dict, same as the H3 backfill.
+
+    ``model`` is accepted for symmetry with the design's helper signature and
+    ignored: the caller only invokes this for a positively detected MAGI-2
+    deployment (a non-MAGI-2 model must go through the H3 backfill instead).
+    """
+    if task_type not in _MAGI2_TASK_TYPES:
+        return
+    extra_params = engine_body.get("extra_params")
+    if not isinstance(extra_params, dict):
+        if task_type == "t2v" and "extra_params" not in engine_body:
+            return
+        extra_params = {}
+    engine_body["extra_params"] = extra_params
+    if task_type == "t2v":
+        return
+    if task_type == "i2v":
+        extra_params.setdefault("first_frame", 0)
+        return
+    # r2va: default first_frame=False (reference mode; see docstring).
+    extra_params.setdefault("first_frame", False)
+    if extra_params.get("reference_groups") is None:
+        extra_params["reference_groups"] = _magi2_default_reference_groups(
+            engine_body, extra_params.get("first_frame")
+        )
+
+
 async def _parse_video_request(
     request: Request,
 ) -> Tuple[Dict[str, Any], str, str, int]:
@@ -1104,6 +1488,14 @@ async def create_video_task(request: Request, user: CurrentUserDep):
 
     async with async_session() as session:
         model = await _resolve_target_model(session, request, user, model_name)
+        magi2 = _is_magi2_video_deployment(model)
+        # MAGI-2 is checked FIRST, before every H3 guard: _is_h3_video_deployment
+        # has an is_video_model fallback that returns True for any video-category
+        # model (MAGI-2 included), so H3 guards would otherwise let l2va/flf2v
+        # through. Unsupported MAGI-2 task types fail here with a MAGI-2-specific
+        # 400 before admission, instance selection, or any task row.
+        if magi2:
+            _check_magi2_task_type(task_type, model_name)
         # Bernini-exclusive playstyles are meaningless on any other backend:
         # LightX2V/custom video engines don't know these task_type values, and
         # mv2v/ads2v additionally carry a comma-joined two-video src_video that a
@@ -1133,8 +1525,13 @@ async def create_video_task(request: Request, user: CurrentUserDep):
         # fail deep inside the engine rather than here. Hence the second,
         # fail-CLOSED test — see _is_h3_video_deployment for why the polarity
         # differs from the ref2va guard below.
-        if task_type in _H3_ONLY_TASK_TYPES and not (
-            model.backend == BackendEnum.VLLM_OMNI and _is_h3_video_deployment(model)
+        if (
+            not magi2
+            and task_type in _H3_ONLY_TASK_TYPES
+            and not (
+                model.backend == BackendEnum.VLLM_OMNI
+                and _is_h3_video_deployment(model)
+            )
         ):
             raise BadRequestException(
                 message=(
@@ -1159,7 +1556,8 @@ async def create_video_task(request: Request, user: CurrentUserDep):
         # never a silently mis-rendered video (the engine's shape inference would
         # also land on ref2va here, so even a lost extra_params.task still 400s).
         if (
-            task_type in _H3_REF2VA_TASK_TYPES
+            not magi2
+            and task_type in _H3_REF2VA_TASK_TYPES
             and model.backend == BackendEnum.VLLM_OMNI
             and _h3_ref2va_capability(model) is False
         ):
@@ -1200,7 +1598,13 @@ async def create_video_task(request: Request, user: CurrentUserDep):
     # always arrive as pre-materialized relative paths in "input_refs" — written
     # by new-api (production) or by this server's /v1/videos/inputs upload
     # endpoint (gpustack-ui admin); the submit body itself never carries bytes.
-    input_overrides = _resolve_input_refs(body.get("input_refs"), user_id, task_type)
+    input_overrides = _resolve_input_refs(
+        body.get("input_refs"),
+        user_id,
+        task_type,
+        model=model,
+        extra_params=body.get("extra_params"),
+    )
     # Music cover/repaint need a driving audio; t2m is pure text. Fail fast before
     # queue/GPU (image i2v-style required-input checks live in the same spirit).
     if task_type == "cover" and "reference_audio_path" not in input_overrides:
@@ -1240,7 +1644,10 @@ async def create_video_task(request: Request, user: CurrentUserDep):
         model.backend == BackendEnum.BERNINI and task_type in _BERNINI_SHARED_TASK_TYPES
     ):
         engine_body.setdefault("task_type", task_type)
-    _backfill_h3_engine_params(engine_body, model.backend, task_type)
+    if magi2:
+        _backfill_magi2_engine_params(engine_body, task_type)
+    else:
+        _backfill_h3_engine_params(engine_body, model.backend, task_type)
     await asyncio.to_thread(_ensure_parent_dir, out_abs)
 
     # Persist BEFORE the engine accepts work: if the row were written after a
@@ -1349,9 +1756,39 @@ def _safe_remove(path: str) -> None:
         pass
 
 
-def _validate_upload_field(task_type: str, model: str, field: str, files: list) -> bool:
-    """Validate an upload request; return whether the field is multi-valued.
-    Raises BadRequestException on any invalid input."""
+async def _resolve_upload_target_model(session: AsyncSession, model_name: str):
+    """Best-effort Model lookup for model-aware upload caps.
+
+    Called ONLY AFTER ``UserService.model_allowed_for_user`` has authorized the
+    caller for ``model_name`` (see upload_video_input), so this lookup cannot
+    turn an unauthorized model name into a capability oracle. Returns the
+    resolved Model when every active route target resolves to a MAGI-2
+    deployment (the upload caps only relax for MAGI-2); otherwise None and the
+    caller keeps the historical model-agnostic caps. A route pointing at
+    multiple/mixed models is deliberately conservative.
+    """
+    try:
+        targets = await ModelRouteService(session).resolve_route_targets(model_name)
+        model_ids = sorted({t.model_id for t in targets if t.model_id is not None})
+        models = []
+        for model_id in model_ids:
+            model = await ModelService(session).get_by_id(model_id)
+            if model is not None:
+                models.append(model)
+        if not models:
+            fallback = await ModelService(session).get_by_name(model_name)
+            if fallback is not None:
+                models = [fallback]
+    except Exception as exc:  # pragma: no cover - defensive fallback
+        logger.warning(f"Upload model lookup failed for {model_name!r}: {exc}")
+        return None
+    if models and all(_is_magi2_video_deployment(m) for m in models):
+        return models[0]
+    return None
+
+
+def _validate_upload_shape(task_type: str, model: str, field: str, files: list) -> None:
+    """Shared shape checks for an upload request (raised before authorization)."""
     if task_type not in _VALID_TASK_TYPES:
         raise BadRequestException(
             message=f"Invalid task_type '{task_type}'", is_openai_exception=True
@@ -1372,11 +1809,28 @@ def _validate_upload_field(task_type: str, model: str, field: str, files: list) 
         raise BadRequestException(
             message=f"No files for '{field}'", is_openai_exception=True
         )
+
+
+def _validate_upload_field(
+    task_type: str,
+    model: str,
+    field: str,
+    files: list,
+    target_model=None,
+) -> bool:
+    """Validate an upload request; return whether the field is multi-valued.
+    Raises BadRequestException on any invalid input.
+
+    ``target_model`` is the resolved Model row when available; passing it makes
+    the per-field cap model-aware (MAGI-2 r2va 50/10/10, i2v 1 image). Omitting
+    it preserves the historical model-agnostic caps.
+    """
+    _validate_upload_shape(task_type, model, field, files)
     # A field is "multi" only where the cap actually allows more than one: a
     # vace / v2v / rv2v upload with two videos, or an InfiniteTalk s2v with two
     # audio files, must be rejected here rather than comma-joined into one
     # invalid path downstream.
-    cap = _input_cap(field, task_type)
+    cap = _input_cap(field, task_type, target_model, upload=True)
     multi = cap > 1
     if len(files) > cap:
         raise BadRequestException(
@@ -1494,7 +1948,11 @@ async def upload_video_input(request: Request, user: CurrentUserDep):
         field = str(form.get("field") or "")
         # File parts are UploadFile (have .file); text parts are str — keep files.
         files = [f for f in form.getlist("files") if hasattr(f, "file")]
-        multi = _validate_upload_field(task_type, model, field, files)
+        # Shape validation stays before authorization (same 400s as before).
+        # The per-field cap is model-aware for MAGI-2 and needs the resolved
+        # model row, so it runs AFTER authorization below but still BEFORE any
+        # NFS write.
+        _validate_upload_shape(task_type, model, field, files)
         # Authorize the model BEFORE writing anything to NFS — otherwise any
         # authenticated caller could name an arbitrary/forbidden model and fill
         # shared storage with orphaned uploads (they're never tied to a task).
@@ -1505,8 +1963,14 @@ async def upload_video_input(request: Request, user: CurrentUserDep):
                 user_id=user.id,
                 api_key=getattr(request.state, "api_key", None),
             )
-        if not allowed:
-            raise NotFoundException(message="Model not found", is_openai_exception=True)
+            if not allowed:
+                raise NotFoundException(
+                    message="Model not found", is_openai_exception=True
+                )
+            target_model = await _resolve_upload_target_model(session, model)
+        multi = _validate_upload_field(
+            task_type, model, field, files, target_model=target_model
+        )
         rels, gid = await _persist_upload_files(
             files, task_type, model, field, multi, user.id
         )

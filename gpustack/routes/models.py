@@ -320,6 +320,8 @@ async def validate_model_in(
     if model_in.gpu_selector is not None and model_in.replicas > 0:
         await validate_gpu_ids(session, model_in, cluster_id=cluster_id)
 
+    validate_vllm_omni_distributed_ray(model_in)
+
     if is_custom_backend(model_in.backend):
         logger.info("Skip model validation for custom backend")
         return
@@ -502,7 +504,13 @@ async def validate_gpu_ids(  # noqa: C901
         if gpu:
             validate_gpu(gpu, model_backend=model_backend)
 
-        if model_backend == BackendEnum.VLLM and len(worker_name_set) > 1:
+        if len(worker_name_set) > 1 and (
+            model_backend == BackendEnum.VLLM
+            or (
+                model_backend == BackendEnum.VLLM_OMNI
+                and model_in.distributed_inference_across_workers
+            )
+        ):
             await validate_distributed_vllm_limit_per_worker(session, model_in, worker)
 
     if (
@@ -549,6 +557,48 @@ async def validate_distributed_vllm_limit_per_worker(
             raise BadRequestException(
                 message=f"Each worker can run only one distributed vLLM instance. Worker '{worker.name}' already has '{instance.name}'."
             )
+
+
+def validate_vllm_omni_distributed_ray(
+    model_in: Union[ModelCreate, ModelUpdate, ModelSpecBase],
+):
+    """Distributed vLLM-Omni is Ray-only.
+
+    vLLM-Omni's diffusion MP executor is local-only, so a model configured for
+    distributed inference must select the Ray executor explicitly. Rejecting
+    this at the API boundary keeps the scheduler's Ray selector and the worker's
+    Ray sidecar path consistent.
+    """
+    if (
+        model_in.backend != BackendEnum.VLLM_OMNI
+        or not model_in.distributed_inference_across_workers
+    ):
+        return
+
+    executor_backend = find_parameter(
+        model_in.backend_parameters, ["distributed-executor-backend"]
+    )
+    if executor_backend is None or executor_backend.strip().lower() != "ray":
+        raise BadRequestException(
+            message=(
+                "vLLM-Omni distributed inference requires "
+                "--distributed-executor-backend ray in backend_parameters."
+            )
+        )
+
+    gpu_selector = getattr(model_in, "gpu_selector", None)
+    if (
+        gpu_selector is None
+        or not gpu_selector.gpus_per_replica
+        or gpu_selector.gpus_per_replica <= 0
+    ):
+        raise BadRequestException(
+            message=(
+                "vLLM-Omni distributed inference requires "
+                "gpu_selector.gpus_per_replica to declare the GPU count of one "
+                "Ray replica (for example 16 for 4 nodes x 4 GPUs)."
+            )
+        )
 
 
 async def assert_cluster_belongs_to_org(
